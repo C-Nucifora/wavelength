@@ -5,10 +5,10 @@ import { join } from "node:path";
 import type { Draft, DraftTrack, Provenance, SeedRequest } from "./types";
 
 type ArtistSeed = { name: string; representative?: string; source: string; sourceUrl: string };
-type CatalogSong = { kind?: string; trackId?: number; artistId?: number; artistName?: string; trackName?: string;
-  collectionName?: string; trackTimeMillis?: number; releaseDate?: string; artworkUrl100?: string; trackViewUrl?: string };
-type CatalogResponse = { results?: CatalogSong[] };
-type SongCandidate = { song: CatalogSong; representative?: string; selection: "Essentials" | "Recent" | "Catalog search review" };
+type CatalogSong = { kind: "song"; trackId: number; artistId: number; artistName: string; trackName: string;
+  collectionName: string; trackTimeMillis: number; releaseDate: string; artworkUrl100?: string; trackViewUrl: string };
+type CatalogResponse = { results?: unknown[] };
+type SongCandidate = { song: CatalogSong; match: DraftTrack["match"]; selection: "Essentials" | "Recent" | "Catalog search review" };
 type Options = { signal: AbortSignal; onProgress: (progress: Draft["progress"]) => void;
   provenance: (artistId: number) => Provenance | undefined };
 const NOISE = "https://everynoise.com/";
@@ -85,8 +85,10 @@ export async function parseArtists(html: string): Promise<ArtistSeed[]> {
 }
 
 function normalize(value: string): string {
-  const cleaned = value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/&/g, " and ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-  return cleaned || value.trim().toLowerCase();
+  // Fold Latin accents without dropping vowel signs or Japanese voicing marks.
+  const cleaned = value.normalize("NFKD").replace(/(\p{Script=Latin})\p{M}+/gu, "$1").toLowerCase()
+    .replace(/&/g, " and ").replace(/[^\p{L}\p{N}\p{M}]+/gu, " ").trim();
+  return /[\p{L}\p{N}]/u.test(cleaned) ? cleaned : value.trim().toLowerCase();
 }
 function titleIdentity(value: string): string {
   // A remaster label describes mastering. Live, remix, edit, and numbered parts remain part of identity.
@@ -192,25 +194,50 @@ async function relatedArtists(seed: string, limit: number, signal: AbortSignal, 
   }
 }
 
+function catalogSongs(result: CatalogResponse): CatalogSong[] {
+  const songs: CatalogSong[] = [];
+  for (const row of result.results ?? []) {
+    const song = row as CatalogSong | null;
+    if (song?.kind !== "song" || !Number.isSafeInteger(song.trackId) || song.trackId <= 0 || !Number.isSafeInteger(song.artistId) || song.artistId <= 0) continue;
+    if (![song.artistName, song.trackName, song.trackViewUrl].every(text => typeof text === "string" && text.trim())) continue;
+    songs.push({ ...song,
+      collectionName: typeof song.collectionName === "string" ? song.collectionName : "",
+      releaseDate: typeof song.releaseDate === "string" ? song.releaseDate : "",
+      artworkUrl100: typeof song.artworkUrl100 === "string" ? song.artworkUrl100 : undefined,
+      trackTimeMillis: Number.isSafeInteger(song.trackTimeMillis) && song.trackTimeMillis >= 0 ? song.trackTimeMillis : 0 });
+  }
+  return songs;
+}
+function newestFirst(a: { releaseDate: string }, b: { releaseDate: string }): number {
+  return b.releaseDate.localeCompare(a.releaseDate);
+}
+function exactFirst(a: SongCandidate, b: SongCandidate): number {
+  return Number(b.match === "exact") - Number(a.match === "exact");
+}
+
 async function songsForArtist(seed: ArtistSeed, request: SeedRequest, signal: AbortSignal, artistIndex: number): Promise<SongCandidate[]> {
   const selection = request.selection === "mix" && request.perArtist === 1 ? (artistIndex % 2 === 0 ? "essentials" : "recent") : request.selection;
   const query = new URL("https://itunes.apple.com/search");
   const representative = selection !== "recent" ? seed.representative : undefined;
   query.search = new URLSearchParams({ term: `${seed.name}${representative ? " " + representative.replace(/\s+-\s+.*remaster.*$/i, "") : ""}`, country: request.country || "AU", entity: "song", limit: "100" }).toString();
   const result = await json<CatalogResponse>(query.href, DAY, signal);
-  const songs = (result.results ?? []).filter(song => song.kind === "song" && Number.isSafeInteger(song.trackId) && Number.isSafeInteger(song.artistId) && song.artistName && song.trackName && song.trackViewUrl);
-  const sameArtist = songs.filter(song => normalize(song.artistName!) === normalize(seed.name));
-  if (representative) sameArtist.sort((a, b) => Number(matchTrack(seed.name, representative, b.artistName!, b.trackName!) === "exact") - Number(matchTrack(seed.name, representative, a.artistName!, a.trackName!) === "exact"));
-  const essentials: SongCandidate[] = sameArtist.map(song => ({ song, representative, selection: "Essentials" }));
+  const sameArtist = catalogSongs(result).filter(song => normalize(song.artistName) === normalize(seed.name));
+  // Rank matching titles first even when the artist's name is ambiguous.
+  const ids = [...new Set(sameArtist.map(s => s.artistId))];
+  const essentials: SongCandidate[] = sameArtist.map(song => ({ song, selection: "Essentials",
+    match: matchTrack(seed.name, representative, song.artistName, song.trackName) }));
+  essentials.sort(exactFirst);
+  if (ids.length !== 1) {
+    if (selection === "recent") return sameArtist.sort(newestFirst).map(song => ({ song, selection: "Catalog search review", match: "review" }));
+    return essentials.map(candidate => ({ ...candidate, match: "review" }));
+  }
   if (selection === "essentials") return essentials;
-  // Resolve the Apple artist before lookup. Same-name artists remain review candidates rather than being merged.
-  const ids = [...new Set(sameArtist.map(s => s.artistId!))];
-  if (ids.length !== 1) return selection === "mix" ? essentials : sameArtist.map(song => ({ song, selection: "Catalog search review" }));
   const lookup = new URL("https://itunes.apple.com/lookup");
   lookup.search = new URLSearchParams({ id: String(ids[0]), entity: "song", sort: "recent", limit: "200", country: request.country || "AU" }).toString();
   const recent = await json<CatalogResponse>(lookup.href, DAY, signal);
-  const latest: SongCandidate[] = (recent.results ?? []).filter(s => s.kind === "song" && s.artistId === ids[0] && Number.isSafeInteger(s.trackId) && s.trackName && s.trackViewUrl)
-    .sort((a, b) => (b.releaseDate ?? "").localeCompare(a.releaseDate ?? "")).map(song => ({ song, selection: "Recent" }));
+  const latest: SongCandidate[] = catalogSongs(recent).filter(s => s.artistId === ids[0])
+    .sort(newestFirst).map(song => ({ song, selection: "Recent", match: matchTrack(seed.name, undefined, song.artistName, song.trackName) }));
+  latest.sort(exactFirst);
   if (selection === "recent") return latest;
   const mixed: SongCandidate[] = [];
   const seen = new Set<number>();
@@ -221,18 +248,19 @@ async function songsForArtist(seed: ArtistSeed, request: SeedRequest, signal: Ab
       const choices = lane === "essentials" ? essentials : latest;
       while ((lane === "essentials" ? essentialIndex : recentIndex) < choices.length) {
         const candidate = choices[lane === "essentials" ? essentialIndex++ : recentIndex++]!;
-        if (seen.has(candidate.song.trackId!)) continue;
-        seen.add(candidate.song.trackId!); mixed.push(candidate); break;
+        if (seen.has(candidate.song.trackId)) continue;
+        seen.add(candidate.song.trackId); mixed.push(candidate); break;
       }
     }
   }
-  return mixed;
+  // A version that needs review should not use the last artist slot ahead of an exact match.
+  return mixed.sort(exactFirst);
 }
 
 export async function buildDraft(request: SeedRequest, options: Options): Promise<{ tracks: DraftTrack[]; warnings: string[] }> {
   const { signal, onProgress, provenance } = options;
   cancelled(signal);
-  const warnings = ["Apple search metadata does not guarantee subscription availability. Music.app verifies additions.", "Unknown AI provenance is not a claim that an artist is human. The AI filter excludes only artists with recorded evidence."];
+  const warnings = ["Apple search results may include songs unavailable in your Apple Music region.", "Unknown AI provenance is not a claim that an artist is human. The AI filter excludes only artists with recorded evidence."];
   onProgress({ done: 0, total: 1, message: "Finding source artists…" });
   let artists: ArtistSeed[];
   const maxArtists = Math.min(80, Math.max(12, request.count * 2));
@@ -265,18 +293,16 @@ export async function buildDraft(request: SeedRequest, options: Options): Promis
     onProgress({ done: i, total: artists.length, message: `Matching ${seed.name} in Apple Music…` });
     try {
       const songs = await songsForArtist(seed, request, signal, i);
-      const ids = new Set(songs.map(s => s.song.artistId));
       let kept = 0;
       for (const candidate of songs) {
-        const { song, representative } = candidate;
+        const { song, match } = candidate;
         if (kept >= request.perArtist) break;
-        const origin = provenance(song.artistId!) ?? { kind: "unknown", evidence: [] };
+        const origin = provenance(song.artistId) ?? { kind: "unknown", evidence: [] };
         if (!request.includeAI && origin.kind === "ai") { excludedAI++; continue; }
-        const match = ids.size > 1 ? "review" : matchTrack(seed.name, representative, song.artistName!, song.trackName!);
         if (candidates.some(t => t.catalogId === song.trackId)) continue;
-        candidates.push({ id: `apple:${song.trackId}`, catalogId: song.trackId!, artistId: song.artistId!, title: song.trackName!, artist: song.artistName!,
-          album: song.collectionName ?? "", durationMs: song.trackTimeMillis ?? 0, releaseDate: song.releaseDate ?? "", artworkUrl: song.artworkUrl100,
-          url: song.trackViewUrl!, source: `${seed.source} · ${candidate.selection}`, sourceUrl: seed.sourceUrl, match, provenance: origin, selected: match === "exact" });
+        candidates.push({ id: `apple:${song.trackId}`, catalogId: song.trackId, artistId: song.artistId, title: song.trackName, artist: song.artistName,
+          album: song.collectionName, durationMs: song.trackTimeMillis, releaseDate: song.releaseDate, artworkUrl: song.artworkUrl100,
+          url: song.trackViewUrl, source: `${seed.source} · ${candidate.selection}`, sourceUrl: seed.sourceUrl, match, provenance: origin, selected: match === "exact" });
         kept++;
       }
     } catch (error) {
@@ -288,8 +314,10 @@ export async function buildDraft(request: SeedRequest, options: Options): Promis
     if (selectTracks(candidates.filter(t => t.selected), request.count, request.perArtist, request.includeAI).length >= request.count) break;
   }
   cancelled(signal);
-  if (request.selection === "recent") candidates.sort((a, b) => b.releaseDate.localeCompare(a.releaseDate));
+  // Fill the draft with exact matches first, then show all retained rows in release order.
+  if (request.selection === "recent") candidates.sort(newestFirst);
   const tracks = selectTracks([...candidates.filter(t => t.selected), ...candidates.filter(t => !t.selected)], request.count, request.perArtist, request.includeAI);
+  if (request.selection === "recent") tracks.sort(newestFirst);
   const selectedCount = tracks.filter(t => t.selected).length;
   if (excludedAI) warnings.push("Excluded catalog results from artists marked AI by recorded evidence.");
   if (tracks.some(t => t.match === "review")) warnings.push("Some artist identities or song versions need review and are unselected.");
