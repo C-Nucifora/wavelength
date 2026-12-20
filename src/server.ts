@@ -66,8 +66,8 @@ export function createApp({store, port, discovery, music, readLibraryHistory, no
       if (reader) {try {if (!complete) await reader.cancel();} finally {reader.releaseLock();}}
     }
   }
-  const preflights = new Map<string, {key: string; checkedAt: number; generation?: string; unavailable?: number}>();
-  const selectionKey = (input: Record<string, unknown>) => JSON.stringify([input.draftId, [...input.trackIds as string[]].sort(), input.includeAI]);
+  const preflights = new Map<string, {key: string; expiresAtMs: number; generation?: string; unavailable?: number}>();
+  let assessmentRevision = 0;
   for (const draft of store.all<Draft>("draft")) if (draft.status === "building") {
     draft.status = "failed";
     draft.error = "The app stopped while building this draft. Build it again.";
@@ -163,6 +163,7 @@ export function createApp({store, port, discovery, music, readLibraryHistory, no
       if (path === "/api/drafts") {
         if (drafts.size) throw new Error("A draft is already building. Cancel it or wait first.");
         const seed = validateSeed(input);
+        if (seed.mode === "discography" && (musicRead || jobs.isActive())) throw busy();
         const draft: Draft = {id: crypto.randomUUID(), request: seed, status: "building", title: `${seed.seed} ${seed.mode === "discography" ? "discography" : seed.selection === "recent" ? "new releases" : "discovery"}`, tracks: [], warnings: [], progress: {done: 0, total: seed.mode === "discography" ? 1 : seed.count, message: seed.mode === "discography" ? "Finding artist releases" : "Finding artists"}, createdAt: new Date().toISOString()};
         store.put("draft", draft.id, draft);
         const controller = new AbortController();
@@ -179,9 +180,10 @@ export function createApp({store, port, discovery, music, readLibraryHistory, no
         return json(draft);
       }
       if (path === "/api/provenance") {
-        if (!Number.isSafeInteger(input.artistId) || Number(input.artistId) <= 0 || !["ai", "human", "unknown"].includes(String(input.kind))) throw new Error("Choose an artist and a supported provenance label.");
+        if (!Number.isSafeInteger(input.artistId) || Number(input.artistId) <= 0 || typeof input.kind !== "string" || !["ai", "human", "unknown"].includes(input.kind)) throw new Error("Choose an artist and a supported provenance label.");
         if (input.evidence !== undefined && (typeof input.evidence !== "string" || input.evidence.length > 2000)) throw new Error("Evidence must be text, up to 2000 characters.");
         store.put("provenance", String(input.artistId), {kind: input.kind, evidence: typeof input.evidence === "string" && input.evidence.trim() ? [input.evidence.trim()] : [], note: "Personal classification, not independently verified"});
+        assessmentRevision++;
         preflights.clear();
         return json({ok: true});
       }
@@ -190,19 +192,23 @@ export function createApp({store, port, discovery, music, readLibraryHistory, no
         if (typeof input.includeAI !== "boolean") throw new Error("Choose whether to include AI artists.");
         const draft = typeof input.draftId === "string" ? store.get<Draft>("draft", input.draftId) : undefined;
         const tracks = selectTracks(draft, input.trackIds, provenance, input.includeAI);
+        const key = JSON.stringify([input.draftId, tracks.map(track => track.id), input.includeAI]);
         if (path === "/api/preflight") {
           if (!music.inspectTracks) throw new Error("Library inspection is unavailable.");
           const release = acquireMusicRead("preflight");
+          const revision = assessmentRevision;
           let result;
           try {result = await music.inspectTracks(tracks);} finally {release();}
+          if (revision !== assessmentRevision) throw new Error("Artist assessments changed. Check the selection again.");
           const id = crypto.randomUUID();
           if (preflights.size >= 64) preflights.delete(preflights.keys().next().value!);
           if (music.kind === "web-session" && !result.generation) throw new Error("Check the Apple Music connection again.");
-          preflights.set(id, {key: selectionKey(input), checkedAt: Date.now(), generation: result.generation, unavailable: result.unavailableCatalogTracks});
-          return json({id, ...result});
+          const expiresAtMs = now() + 10 * 60_000;
+          preflights.set(id, {key, expiresAtMs, generation: result.generation, unavailable: result.unavailableCatalogTracks});
+          return json({...result, id, expiresAtMs});
         }
         const check = typeof input.preflightId === "string" ? preflights.get(input.preflightId) : undefined;
-        if (!check || check.key !== selectionKey(input) || Date.now() - check.checkedAt > 10 * 60_000) throw new Error("Check the library for this selection before creating the playlist.");
+        if (!check || check.key !== key || now() >= check.expiresAtMs) throw new Error("Check the library for this selection before creating the playlist.");
         if (check.unavailable) throw new Error("Some selected songs are unavailable in your Apple Music storefront. Change the selection and check again.");
         const job = jobs.create(playlistName(input.name), tracks, input.includeAI, check.generation);
         preflights.delete(input.preflightId as string);
@@ -218,7 +224,11 @@ export function createApp({store, port, discovery, music, readLibraryHistory, no
       if (jobAction) {
         const id = jobAction[1]!;
         if (jobAction[2] === "cancel") return json(jobs.cancel(id));
-        if (jobAction[2] === "retry") {if (musicRead) throw busy(); return json(jobs.retry(id));}
+        if (jobAction[2] === "retry") {
+          if (musicRead) throw busy();
+          if (input.includeAI !== true && jobs.get(id)?.includeAI === true) throw new Error("Turn on Include AI artists to retry this saved playlist.");
+          return json(jobs.retry(id));
+        }
         const release = acquireMusicRead("open");
         try {await jobs.open(id);} finally {release();}
         return json({ok: true});

@@ -42,13 +42,14 @@ export function playlistName(value: unknown) {
 }
 export function selectTracks(draft: Draft | undefined, ids: unknown, provenance: (artistId: number) => Provenance | undefined, includeAI = draft?.request.includeAI === true): DraftTrack[] {
   if (!draft || draft.status !== "ready") throw new Error("Build and review a playlist draft first.");
-  if (!Array.isArray(ids) || !ids.length || ids.length > (draft.request.mode === "discography" ? 1000 : 50) || ids.some(id => typeof id !== "string") || new Set(ids).size !== ids.length) throw new Error("Select unique songs from this draft.");
-  const tracks = ids.map(id => {
-    const track = draft.tracks.find(track => track.id === id);
-    if (!track) throw new Error("Song not found in this draft.");
+  if (!Array.isArray(ids) || !ids.length || ids.length > (draft.request.mode === "discography" ? 1000 : 50) || ids.some(id => typeof id !== "string")) throw new Error("Select unique songs from this draft.");
+  const selected = new Set(ids);
+  if (selected.size !== ids.length) throw new Error("Select unique songs from this draft.");
+  const tracks = draft.tracks.filter(track => selected.has(track.id));
+  if (tracks.length !== selected.size) throw new Error("Song not found in this draft.");
+  return tracks.map(track => {
     const latest = provenance(track.artistId) || track.provenance;
     if (!includeAI && latest.kind === "ai") throw new Error(`AI artists are off. Remove ${track.artist} or turn AI artists on.`);
     return {...track, provenance: latest};
   });
-  return draft.request.mode === "discography" ? tracks.sort((a, b) => draft.tracks.findIndex(t => t.id === a.id) - draft.tracks.findIndex(t => t.id === b.id)) : tracks;
 }
