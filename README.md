@@ -67,7 +67,9 @@ Drafts, jobs, assessments, history, discovery cache, private cover assets and pe
 
 ## Development
 
-The browser interface is a developer view of the engine, with no credential fields or setup endpoints. Use the native app to connect. `bun start` or `Start Wavelength.command` opens the developer interface in Safari at `http://127.0.0.1:8769`; Control-C stops it. `bun run dev` starts without opening a browser. `WAVELENGTH_DATA_DIR` and `PORT` select developer data and loopback port. The native app uses its own Application Support location and private port. A standalone engine needs an explicitly selected compiled helper via `WAVELENGTH_WEB_MUSIC_BRIDGE`; it never compiles or falls back to the old UI helper.
+The browser interface is a developer view of the engine, with no credential fields or setup endpoints. Use the native app to connect. `bun start` or `Start Wavelength.command` opens the developer interface in Safari at `http://127.0.0.1:8769`. Control-C stops it. `bun run dev` starts without opening a browser. Set `PORT` to change the developer port.
+
+The developer engine and native app share the same data directory by default. Only one engine can use a directory at a time so startup recovery won't mark another engine's work interrupted. To run both, set `WAVELENGTH_DATA_DIR` to a separate directory for the developer engine. A standalone engine needs an explicitly selected compiled helper via `WAVELENGTH_WEB_MUSIC_BRIDGE`. It never compiles or falls back to the old UI helper.
 
 ```sh
 bun install --frozen-lockfile

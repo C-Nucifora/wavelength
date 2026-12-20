@@ -6,18 +6,49 @@ import type {HistoryEnvelope} from "./history-types";
 
 export const dataDirectory = process.env.WAVELENGTH_DATA_DIR || join(homedir(), "Library/Application Support/Wavelength");
 
+function restrictDatabaseFiles(path: string, allowMissingDatabase = false) {
+  if (path === ":memory:") return;
+  const files: string[] = [];
+  for (const file of [path, `${path}-wal`, `${path}-shm`, `${path}-journal`]) {
+    try {
+      if (!lstatSync(file).isFile()) throw new Error("Database paths must be regular files, not symbolic links.");
+      files.push(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT" && (allowMissingDatabase || file !== path)) continue;
+      throw error;
+    }
+  }
+  for (const file of files) chmodSync(file, 0o600);
+}
+
+function openDatabase(path: string, setup: string) {
+  if (path !== ":memory:") mkdirSync(dirname(path), {recursive: true, mode: 0o700});
+  restrictDatabaseFiles(path, true);
+  const db = new Database(path, {create: true});
+  try {
+    db.exec(setup);
+    restrictDatabaseFiles(path);
+    return db;
+  } catch (error) {db.close(); throw error;}
+}
+
+// Startup recovery must never run on another live engine's drafts or jobs.
+// Hold a separate SQLite write lock so state transactions can still commit.
+export function acquireEngineLock() {
+  // Give an exiting engine the same two seconds as the native stop sequence.
+  try {return openDatabase(join(dataDirectory, "engine-lock.sqlite"), "PRAGMA busy_timeout=2000; BEGIN IMMEDIATE");}
+  catch (error) {
+    if ((error as {code?: string}).code === "SQLITE_BUSY") return;
+    throw error;
+  }
+}
+
 export class Store {
   private db: Database;
   private path: string;
   constructor(path = join(dataDirectory, "state.sqlite")) {
     this.path = path === ":memory:" ? path : resolve(path);
-    if (this.path !== ":memory:") mkdirSync(dirname(this.path), {recursive: true, mode: 0o700});
-    this.restrictDatabaseFiles(true);
-    this.db = new Database(this.path, {create: true});
-    try {
-      this.db.exec("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS state (kind TEXT NOT NULL, id TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY(kind, id))");
-      this.restrictDatabaseFiles();
-    } catch (error) { this.db.close(); throw error; }
+    this.db = openDatabase(this.path, "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS state (kind TEXT NOT NULL, id TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY(kind, id))");
   }
   put(kind: string, id: string, value: unknown) {
     this.db.query("INSERT INTO state VALUES (?, ?, ?) ON CONFLICT(kind, id) DO UPDATE SET json=excluded.json").run(kind, id, JSON.stringify(value));
@@ -42,37 +73,23 @@ export class Store {
   }
   replaceHistory(envelope: HistoryEnvelope): void {
     this.validateHistory(envelope);
-    this.restrictDatabaseFiles();
+    restrictDatabaseFiles(this.path);
     this.db.transaction(() => {
       this.put("history", envelope.source, envelope);
-      this.restrictDatabaseFiles();
+      restrictDatabaseFiles(this.path);
     })();
   }
   forgetHistory(): void {
-    this.restrictDatabaseFiles();
+    restrictDatabaseFiles(this.path);
     this.db.transaction(() => {
       this.db.exec("DELETE FROM state WHERE kind='history' AND id IN ('library','export')");
-      this.restrictDatabaseFiles();
+      restrictDatabaseFiles(this.path);
     })();
   }
   private validateHistory(envelope: HistoryEnvelope): void {
     if (!envelope || envelope.schemaVersion !== 1 || !["library", "export"].includes(envelope.source)) {
       throw new Error("Unsupported history schema. Forget and reimport history.");
     }
-  }
-  private restrictDatabaseFiles(allowMissingDatabase = false): void {
-    if (this.path === ":memory:") return;
-    const files: string[] = [];
-    for (const file of [this.path, `${this.path}-wal`, `${this.path}-shm`]) {
-      try {
-        if (!lstatSync(file).isFile()) throw new Error("History database paths must be regular files, not symbolic links.");
-        files.push(file);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT" && (allowMissingDatabase || file !== this.path)) continue;
-        throw error;
-      }
-    }
-    for (const file of files) chmodSync(file, 0o600);
   }
   close() {this.db.close();}
 }
