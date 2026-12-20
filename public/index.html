@@ -33,7 +33,7 @@
         <button type="submit" class="primary wide" id="build" disabled>Preview playlist</button>
         <button type="button" class="wide" id="cancel-draft" hidden>Cancel preview</button>
       </form>
-      <p class="help">Preview and check first. Only Create in Music changes your library.</p>
+      <p class="help">Preview and check first. Creating or retrying a playlist can change your library.</p>
     </aside>
     <main class="main">
       <div class="intro"><div><p class="eyebrow">Discover / review / create</p><h1>Find your next playlist.</h1><p class="help">Choose a starting point, then make the playlist yours.</p></div><span class="dial" aria-hidden="true"></span></div>
@@ -46,7 +46,7 @@
       <div id="warnings" class="warnings" hidden></div>
       <div class="review" id="review-notice" hidden><span id="review-label"></span><button type="button" id="review-btn" aria-expanded="false" aria-controls="provenance">Review sources</button></div>
       <section class="provenance" id="provenance" aria-label="Sources and artist provenance" hidden></section>
-      <div class="footer"><p class="help" id="create-note">Check your library to see how many selected songs will be added. The check only reads your library.</p><div class="create-actions"><button type="button" id="deselect-unavailable" hidden disabled>Deselect unavailable</button><button type="button" id="check-library" hidden disabled>Check library</button><button type="button" class="primary" id="create" disabled>Create in Music ↗</button></div></div>
+      <div class="footer"><p class="help" id="create-note">Check your selection before creating a playlist.</p><div class="create-actions"><button type="button" id="deselect-unavailable" hidden disabled>Deselect unavailable</button><button type="button" id="check-library" hidden disabled>Check selection</button><button type="button" class="primary" id="create" disabled>Create in Music ↗</button></div></div>
       <section class="job" id="job" aria-label="Music playlist progress" hidden><div class="job-heading"><h2 id="job-title"></h2><span class="count" id="job-count"></span></div><p class="help" id="job-message"></p><progress id="job-meter" aria-label="Playlist creation progress"></progress><div id="job-tracks"></div><div class="job-actions"><button type="button" id="cancel-job" hidden>Cancel creation</button><button type="button" class="primary" id="retry-job" hidden>Retry failed songs</button><button type="button" id="open-job" hidden>Open in Music ↗</button></div></section>
       <p class="status" id="status" role="status" aria-live="polite" aria-atomic="true"></p>
       <p class="notice">Discovery uses public genre and song information. Artist provenance can be unknown; an AI filter cannot certify human authorship.</p>

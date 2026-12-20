@@ -120,6 +120,7 @@ export function createApp({store, port, discovery, music, readLibraryHistory, no
     if (!["GET", "POST"].includes(request.method)) return json({error: "Method not allowed."}, 405);
     try {
       if (request.method === "GET") {
+        if (path === "/favicon.ico") return new Response(null, {status: 204, headers});
         if (path === "/api/history") return json(summarizeHistory(store.history(), validateHistoryQuery(new URL(request.url).searchParams), now()));
         if (path === "/api/session") return json({token});
         if (path === "/api/ready") return json({ready: true, instance: process.env.WAVELENGTH_INSTANCE || "", activeJob: jobs.latest()});

@@ -1,16 +1,25 @@
 (() => {
   'use strict';
   const byId = id => document.getElementById(id);
-  const state = { token: '', backend: null, generation: null, mode: 'genre', seeds: { genre: '', artist: '' }, draft: null, job: null, preflight: null, catalogAvailability: null, busy: false, draftTimer: null, jobTimer: null, statusTimer: null, draftRevision: 0, jobRevision: 0, removed: new Set(), overrides: new Map() };
+  const state = {
+    token: '', backend: null, generation: null, generationRevision: 0,
+    mode: 'genre', seeds: { genre: '', artist: '' }, draft: null, job: null,
+    preflight: null, catalogAvailability: null, busy: false, awaitingJobStatus: false,
+    draftTimer: null, jobTimer: null, statusTimer: null, draftRevision: 0, jobRevision: 0,
+    removed: new Set(), overrides: new Map()
+  };
   const songActive = () => state.job && ['queued', 'running'].includes(state.job.state);
   const runningJob = () => songActive() || ['pending', 'applying'].includes(state.job?.cover?.state);
   const finishableJob = () => state.job?.writer === 'web-session' && state.job.creationState === 'known' && state.job.playlistId && state.job.tracks.length > 0 && state.job.tracks.every(result => result.state === 'added' && result.outcome === 'confirmed');
   const buildingDraft = () => state.draft?.status === 'building';
-  const locked = () => state.busy || !!runningJob();
+  const locked = () => state.busy || state.awaitingJobStatus || !!runningJob();
   const visibleTracks = () => state.draft?.tracks.filter(track => !state.removed.has(track.id)) || [];
   const selectedTracks = () => visibleTracks().filter(track => track.selected && (byId('ai').checked || track.provenance.kind !== 'ai'));
+  const songCount = count => `${count} ${count === 1 ? 'song' : 'songs'}`;
   const selectionKey = () => JSON.stringify([state.draft?.id, byId('ai').checked, selectedTracks().map(track => track.id).sort()]);
-  const validPreflight = () => state.preflight && state.preflight.key === selectionKey();
+  const expiryMessage = 'Selection check expired. Check the selection again before creating.';
+  const expiredPreflight = () => state.preflight && Date.now() >= state.preflight.expiresAtMs;
+  const validPreflight = () => state.preflight && !expiredPreflight() && state.preflight.key === selectionKey();
   const unavailableTrack = track => state.catalogAvailability?.unavailableCatalogIds?.includes(String(track.catalogId));
 
   function invalidatePreflight(clearAvailability = false) {
@@ -29,6 +38,12 @@
   function announce(message, error = false) {
     byId('status').textContent = message;
     byId('status').classList.toggle('error', error);
+  }
+
+  function announceDraft(draft) {
+    if (draft.status === 'ready') announce(`Preview ready. ${songCount(selectedTracks().length)} selected.`);
+    else if (draft.status === 'cancelled') announce('Preview cancelled.');
+    else announce(draft.error || `Preview ${draft.status}.`, draft.status === 'failed');
   }
 
   function safeUrl(value) {
@@ -71,22 +86,22 @@
     const scanning = buildingDraft();
     byId('build').disabled = !state.token || busy || scanning || !byId('seed').value.trim();
     byId('cancel-draft').hidden = !scanning;
-    byId('cancel-draft').disabled = state.busy;
+    byId('cancel-draft').disabled = state.busy || !state.token;
     const readySelection = state.draft?.status === 'ready' && selectedTracks().length > 0;
     byId('check-library').hidden = !readySelection;
     byId('check-library').disabled = !state.token || busy || scanning || !readySelection;
     byId('deselect-unavailable').hidden = !selectedTracks().some(unavailableTrack);
     byId('deselect-unavailable').disabled = !state.token || busy || scanning || !readySelection;
     byId('create').disabled = !state.token || busy || scanning || !readySelection || !byId('title').value.trim() || !validPreflight() || !!state.preflight?.unavailableCatalogTracks;
-    byId('title').disabled = !state.draft || scanning || busy;
+    byId('title').disabled = state.draft?.status !== 'ready' || busy;
     for (const id of ['genre', 'artist', 'seed', 'length', 'selection', 'per-artist', 'country', 'ai']) byId(id).disabled = busy || scanning;
     byId('cancel-job').hidden = !songActive();
-    byId('cancel-job').disabled = state.busy;
-    byId('retry-job').hidden = !state.job || (state.backend === 'web-session' && (!state.job.writer || state.job.creationState === 'unknown')) || !['partial', 'failed', 'interrupted', 'cancelled'].includes(state.job.state) || (!finishableJob() && !state.job.tracks.some(result => result.state !== 'added'));
+    byId('cancel-job').disabled = state.busy || !state.token;
+    byId('retry-job').hidden = !state.job || (state.backend === 'web-session' && state.job.writer !== 'web-session') || (state.job.writer === 'web-session' && state.job.creationState === 'unknown') || !['partial', 'failed', 'interrupted', 'cancelled'].includes(state.job.state) || (!finishableJob() && !state.job.tracks.some(result => result.state !== 'added'));
     byId('retry-job').textContent = finishableJob() ? 'Finish playlist' : 'Retry remaining songs';
-    byId('retry-job').disabled = state.busy || !!runningJob() || scanning || !state.token;
-    byId('open-job').hidden = state.backend === 'web-session' || !state.job?.playlistId;
-    byId('open-job').disabled = state.busy || !!runningJob() || !state.token;
+    byId('retry-job').disabled = busy || scanning || !state.token;
+    byId('open-job').hidden = state.backend === 'web-session' || state.job?.writer === 'web-session' || !state.job?.playlistId;
+    byId('open-job').disabled = busy || !state.token;
     document.querySelectorAll('.track-select, .remove, .classification input, .classification select, .classification button').forEach(node => { node.disabled = busy || scanning || !state.token; });
     for (const checkbox of document.querySelectorAll('.track-select')) {
       const track = state.draft?.tracks.find(item => item.id === checkbox.dataset.id);
@@ -125,12 +140,15 @@
         checkbox.dataset.id = track.id;
         checkbox.setAttribute('aria-label', `Include ${track.title} by ${track.artist}`);
         checkbox.addEventListener('change', () => {
+          if (checkbox.disabled || (track.provenance.kind === 'ai' && !byId('ai').checked)) {
+            checkbox.checked = !!track.selected;
+            return;
+          }
           track.selected = checkbox.checked;
           invalidatePreflight();
           row.classList.toggle('excluded', !checkbox.checked);
-          renderCount();
           updateControls();
-          announce(`${selectedTracks().length} songs selected.`);
+          announce(`${songCount(selectedTracks().length)} selected.`);
         });
         const cover = element('span', 'cover');
         const artwork = safeUrl(track.artworkUrl);
@@ -150,12 +168,13 @@
         remove.type = 'button';
         remove.setAttribute('aria-label', `Remove ${track.title}`);
         remove.addEventListener('click', () => {
+          if (remove.disabled) return;
           state.removed.add(track.id);
           invalidatePreflight();
           renderDraft();
           const buttons = document.querySelectorAll('#tracks .remove');
           (buttons[Math.min(index, buttons.length - 1)] || byId('build')).focus();
-          announce(`Removed ${track.title}. ${selectedTracks().length} songs selected.`);
+          announce(`Removed ${track.title}. ${songCount(selectedTracks().length)} selected.`);
         });
         row.append(checkbox, cover, info, tag, remove);
         return row;
@@ -167,12 +186,29 @@
   function renderCount() {
     const tracks = visibleTracks();
     byId('count').textContent = state.draft ? `${selectedTracks().length} selected · ${tracks.length} found` : 'No songs yet';
-    byId('create-note').textContent = validPreflight() ? state.preflight.generation ? `${state.preflight.total} selected songs. ${state.preflight.availableCatalogTracks} available, ${state.preflight.unavailableCatalogTracks} unavailable in ${state.preflight.storefront.toUpperCase()}.` : `${state.preflight.total} selected songs. ${state.preflight.newLibraryAdditions} will be added to your library; ${state.preflight.existingLibrarySongs} already there.` : state.backend === 'web-session' ? 'Check the Apple Music catalog for this selection. Connect using the native app.' : `${state.draft ? selectedTracks().length + ' selected songs. ' : ''}Check your library to see how many will be added. The check only reads your library.`;
+    const note = byId('create-note');
+    if (expiredPreflight()) {
+      note.textContent = expiryMessage;
+    } else if (validPreflight()) {
+      const check = state.preflight;
+      const selection = `${check.total} selected ${check.total === 1 ? 'song' : 'songs'}.`;
+      note.textContent = check.generation
+        ? `${selection} ${check.availableCatalogTracks} available, ${check.unavailableCatalogTracks} unavailable in ${check.storefront.toUpperCase()}.`
+        : `${selection} ${check.newLibraryAdditions} will be added to your library; ${check.existingLibrarySongs} already there.`;
+    } else if (state.backend === 'web-session') {
+      note.textContent = 'Check which songs are available in your Apple Music region.';
+    } else {
+      note.textContent = 'Check your library to see how many songs will be added. The check only reads your library.';
+    }
   }
 
   function renderProvenance() {
     const tracks = visibleTracks();
     byId('review-notice').hidden = !tracks.length;
+    if (!tracks.length) {
+      byId('review-btn').setAttribute('aria-expanded', 'false');
+      byId('provenance').hidden = true;
+    }
     const unknown = new Set(tracks.filter(track => track.provenance.kind === 'unknown').map(track => track.artistId)).size;
     const ambiguous = tracks.filter(track => track.match === 'review').length;
     byId('review-label').textContent = [unknown ? `${unknown} ${unknown === 1 ? 'artist has' : 'artists have'} unknown provenance.` : 'Artist provenance is available for review.', ambiguous ? `${ambiguous} ${ambiguous === 1 ? 'match needs' : 'matches need'} your selection.` : ''].filter(Boolean).join(' ');
@@ -211,6 +247,7 @@
       form.append(kind, evidence, save);
       form.addEventListener('submit', async event => {
         event.preventDefault();
+        if (locked() || buildingDraft() || !state.token) return;
         invalidatePreflight();
         state.busy = true;
         updateControls();
@@ -297,12 +334,13 @@
       renderDraft();
       if (draft.status === 'building') state.draftTimer = setTimeout(() => pollDraft(id), 900);
       else {
-        announce(draft.status === 'ready' ? `Preview ready. ${selectedTracks().length} songs selected.` : draft.error || `Preview ${draft.status}.`, draft.status === 'failed');
-        if (draft.status === 'ready') byId('title').focus();
+        announceDraft(draft);
+        if (draft.status === 'ready' && !byId('title').disabled) byId('title').focus();
       }
     } catch (error) {
+      if (state.draft?.id !== id || revision !== state.draftRevision) return;
       announce(`Cannot update the preview. ${error.message}`, true);
-      if (state.draft?.id === id && revision === state.draftRevision && buildingDraft()) state.draftTimer = setTimeout(() => pollDraft(id), 3000);
+      if (buildingDraft()) state.draftTimer = setTimeout(() => pollDraft(id), 3000);
     }
   }
 
@@ -316,50 +354,87 @@
       state.job = job;
       renderJob();
       if (runningJob()) state.jobTimer = setTimeout(() => pollJob(id), 1200);
-      else {
-        announce(job.message, ['partial', 'failed', 'interrupted'].includes(job.state));
-        renderDraft();
-      }
+      else announce(job.message, ['partial', 'failed', 'interrupted'].includes(job.state));
     } catch (error) {
+      if (state.job?.id !== id || revision !== state.jobRevision) return;
       announce(`Cannot update playlist progress. ${error.message}`, true);
-      if (state.job?.id === id && revision === state.jobRevision && runningJob()) state.jobTimer = setTimeout(() => pollJob(id), 3000);
+      if (runningJob()) state.jobTimer = setTimeout(() => pollJob(id), 3000);
     }
   }
 
   function acceptStatusJob(job, revision) {
-    if (revision !== state.jobRevision || !job) return;
+    if (revision !== state.jobRevision) return;
+    if (state.awaitingJobStatus) {
+      state.awaitingJobStatus = false;
+      announce(job?.message || 'No saved playlist job found. Check your selection before creating.');
+    }
+    if (!job) return;
+    if (state.job && JSON.stringify(state.job) === JSON.stringify(job)) {
+      if (!runningJob()) clearTimeout(state.jobTimer);
+      return;
+    }
+    clearTimeout(state.jobTimer);
     state.jobRevision++;
     state.job = job;
     renderJob();
     if (runningJob()) pollJob(state.job.id);
-    else clearTimeout(state.jobTimer);
+  }
+
+  async function recoverJobSubmission(error) {
+    // A response can be lost after the engine has already saved the job.
+    const revision = ++state.jobRevision;
+    try {
+      const ready = await api('/api/ready');
+      if (revision !== state.jobRevision) return;
+      const previous = state.job;
+      acceptStatusJob(ready.activeJob, revision);
+      if (state.job !== previous) announce(`Restored saved playlist progress. ${state.job.message}`);
+      else announce(error.message, true);
+    } catch {
+      if (revision !== state.jobRevision) return;
+      state.awaitingJobStatus = true;
+      announce('Could not confirm playlist progress. Controls stay locked while Wavelength checks again.', true);
+    }
   }
 
   async function refreshStatus() {
     clearTimeout(state.statusTimer);
     const revision = state.jobRevision;
+    const genRevision = state.generationRevision;
     try {
       const result = await api('/api/status');
       const music = result.music;
-      if (state.generation !== music.generation && state.backend === 'web-session') { invalidatePreflight(true); renderTracks(); }
-      state.backend = music.backend; state.generation = music.generation;
-      byId('connection').textContent = music.backend === 'web-session' ? `Apple Music · ${music.connection === 'saved' ? 'Connection saved' : 'Connect in the native app'}` : music.running ? 'Music is open · Local connection' : 'Music is closed · Local connection';
-      const guidance = [];
-      if (music.message) guidance.push(music.message);
-      if (music.backend !== 'web-session' && !music.accessibility) guidance.push('To add songs through Music, open System Settings → Privacy & Security → Accessibility and enable the Terminal app or Bun that launched Wavelength.');
-      if (music.backend !== 'web-session' && music.automation === 'denied') guidance.push('Allow your Terminal app to control Music in System Settings → Privacy & Security → Automation.');
-      if (music.platform !== 'darwin' && !music.message) guidance.push('Creating playlists requires macOS and Music.');
-      byId('permission').hidden = !guidance.length;
-      byId('permission').replaceChildren(...guidance.map(message => element('p', '', message)));
+      const freshMusic = genRevision === state.generationRevision || music.generation === state.generation;
+      if (freshMusic) {
+        const generationChanged = (state.backend === 'web-session' && state.generation !== music.generation) ||
+          (state.catalogAvailability?.generation && state.catalogAvailability.generation !== music.generation);
+        state.backend = music.backend;
+        if (state.generation !== music.generation) {
+          state.generation = music.generation;
+          state.generationRevision++;
+        }
+        if (generationChanged) { invalidatePreflight(true); renderTracks(); }
+        else renderCount();
+        byId('connection').textContent = music.backend === 'web-session' ? `Apple Music · ${music.connection === 'saved' ? 'Connection saved' : 'Connect in the native app'}` : music.running ? 'Music is open · Local connection' : 'Music is closed · Local connection';
+        const guidance = [];
+        if (music.message) guidance.push(music.message);
+        if (music.backend !== 'web-session' && !music.accessibility) guidance.push('To add songs through Music, open System Settings → Privacy & Security → Accessibility and enable the Terminal app or Bun that launched Wavelength.');
+        if (music.backend !== 'web-session' && music.automation === 'denied') guidance.push('Allow your Terminal app to control Music in System Settings → Privacy & Security → Automation.');
+        if (music.platform !== 'darwin' && !music.message) guidance.push('Creating playlists requires macOS and Music.');
+        byId('permission').hidden = !guidance.length;
+        byId('permission').replaceChildren(...guidance.map(message => element('p', '', message)));
+      }
       acceptStatusJob(result.activeJob, revision);
     } catch (error) {
-      byId('connection').textContent = 'Connection unavailable'; announce(error.message, true);
+      byId('connection').textContent = 'Connection unavailable';
+      if (!state.awaitingJobStatus) announce(error.message, true);
       try { acceptStatusJob((await api('/api/ready')).activeJob, revision); } catch {}
     }
     finally { updateControls(); state.statusTimer = setTimeout(refreshStatus, 15000); }
   }
 
   for (const mode of ['genre', 'artist']) byId(mode).addEventListener('click', () => {
+    if (byId(mode).disabled) return;
     state.seeds[state.mode] = byId('seed').value;
     state.mode = mode;
     for (const other of ['genre', 'artist']) byId(other).setAttribute('aria-pressed', String(other === mode));
@@ -385,14 +460,17 @@
     event.preventDefault();
     if (byId('build').disabled || !byId('settings').reportValidity()) return;
     invalidatePreflight(true);
+    renderTracks();
     state.busy = true;
     updateControls();
     announce('Finding songs for your preview.');
     try {
       const request = { mode: state.mode, seed: byId('seed').value.trim(), count: Number(byId('length').value), selection: byId('selection').value, perArtist: Number(byId('per-artist').value), includeAI: byId('ai').checked, country: byId('country').value };
       const draft = await api('/api/drafts', request);
+      clearTimeout(state.draftTimer);
       state.draftRevision++;
       state.removed.clear();
+      state.overrides.clear();
       state.draft = applyOverrides(draft, true);
       updateAI();
       byId('title').value = draft.title;
@@ -400,23 +478,32 @@
       byId('provenance').hidden = true;
       renderDraft();
       if (draft.status === 'building') state.draftTimer = setTimeout(() => pollDraft(draft.id), 300);
-      else announce(`Preview ready. ${selectedTracks().length} songs selected.`);
+      else announceDraft(draft);
     } catch (error) { announce(error.message, true); }
     finally { state.busy = false; updateControls(); }
   });
 
   byId('cancel-draft').addEventListener('click', async () => {
-    if (state.busy || !buildingDraft()) return;
+    if (byId('cancel-draft').disabled || !buildingDraft()) return;
+    const draftId = state.draft.id;
+    clearTimeout(state.draftTimer);
+    state.draftRevision++;
     state.busy = true;
     updateControls();
     try {
-      state.draft = applyOverrides(await api(`/api/drafts/${encodeURIComponent(state.draft.id)}/cancel`, {}));
-      state.draftRevision++;
-      clearTimeout(state.draftTimer);
+      const draft = await api(`/api/drafts/${encodeURIComponent(draftId)}/cancel`, {});
+      state.draft = applyOverrides(draft, true);
       renderDraft();
-      announce('Preview cancelled.');
-    } catch (error) { announce(error.message, true); }
-    finally { state.busy = false; updateControls(); if (!buildingDraft()) byId('build').focus(); }
+      announceDraft(draft);
+    } catch (error) {
+      announce(error.message, true);
+      if (state.draft?.id === draftId && buildingDraft()) state.draftTimer = setTimeout(() => pollDraft(draftId), 900);
+    }
+    finally {
+      state.busy = false;
+      updateControls();
+      if (!buildingDraft()) (state.draft?.status === 'ready' && !byId('title').disabled ? byId('title') : byId('build')).focus();
+    }
   });
 
   byId('check-library').addEventListener('click', async () => {
@@ -428,13 +515,25 @@
     announce(state.backend === 'web-session' ? 'Checking Apple Music catalog availability.' : 'Checking the selected songs in your library. Music may ask for permission to read it.');
     try {
       const key = selectionKey();
+      const genRevision = state.generationRevision;
       const result = await api('/api/preflight', { draftId: state.draft.id, trackIds: selectedTracks().map(track => track.id), includeAI: byId('ai').checked });
-      if (key === selectionKey() && (!result.generation || !state.generation || result.generation === state.generation)) {
+      const selectionMatched = key === selectionKey();
+      const generationMatched = !result.generation || genRevision === state.generationRevision || result.generation === state.generation;
+      if (selectionMatched && generationMatched) {
+        if (result.generation && state.generation !== result.generation) {
+          state.generation = result.generation;
+          state.generationRevision++;
+        }
         state.preflight = { ...result, key };
         state.catalogAvailability = result;
       }
       renderTracks();
-      announce(!state.preflight ? 'Selection changed. Check again.' : state.backend === 'web-session' ? result.unavailableCatalogTracks ? 'Some songs are unavailable. Deselect unavailable songs, then check the remaining selection again.' : 'Catalog check complete. Review the counts before creating.' : 'Library check complete. Review the addition count before creating your playlist.');
+      if (!selectionMatched) announce('Selection changed. Check again.');
+      else if (!generationMatched) announce('Connection changed. Check again.');
+      else if (expiredPreflight()) announce(expiryMessage);
+      else if (result.unavailableCatalogTracks) announce('Some songs are unavailable. Deselect unavailable songs, then check the remaining selection again.');
+      else if (result.generation || state.backend === 'web-session') announce('Catalog check complete. Review the counts before creating.');
+      else announce('Library check complete. Review the addition count before creating your playlist.');
     } catch (error) { announce(error.message, true); }
     finally { state.busy = false; updateControls(); }
   });
@@ -445,11 +544,13 @@
     invalidatePreflight();
     renderTracks();
     updateControls();
-    announce(`Unavailable songs deselected. Check the remaining ${selectedTracks().length} songs again before creating.`);
+    const remaining = selectedTracks().length;
+    announce(remaining ? `Unavailable songs deselected. Check the remaining ${songCount(remaining)} again before creating.` : 'Unavailable songs deselected. Select songs to check before creating.');
   });
 
   byId('create').addEventListener('click', async () => {
-    if (byId('create').disabled) return;
+    if (expiredPreflight()) { renderCount(); updateControls(); announce(expiryMessage); return; }
+    if (byId('create').disabled || !validPreflight()) return;
     const preflightId = state.preflight.id;
     invalidatePreflight();
     state.busy = true;
@@ -457,35 +558,50 @@
     announce('Creating your playlist in Music.');
     try {
       state.job = await api('/api/jobs', { draftId: state.draft.id, name: byId('title').value.trim(), trackIds: selectedTracks().map(track => track.id), includeAI: byId('ai').checked, preflightId });
+      clearTimeout(state.jobTimer);
       state.jobRevision++;
       renderJob();
       if (runningJob()) state.jobTimer = setTimeout(() => pollJob(state.job.id), 400);
       else announce(state.job.message, state.job.state !== 'complete');
-    } catch (error) { announce(error.message, true); }
+    } catch (error) { await recoverJobSubmission(error); }
     finally { state.busy = false; updateControls(); }
   });
 
-  async function jobAction(action) {
-    if (state.busy || !state.job) return;
+  async function jobAction(action, buttonId) {
+    if (byId(buttonId).disabled || byId(buttonId).hidden || state.busy || !state.job) return;
+    if (action === 'retry' && state.job.includeAI && !byId('ai').checked) {
+      announce('Turn on Include AI artists to retry this saved playlist.', true);
+      return;
+    }
+    const jobId = state.job.id;
+    const mutates = action !== 'open';
+    if (mutates) {
+      clearTimeout(state.jobTimer);
+      state.jobRevision++;
+    }
     state.busy = true;
     updateControls();
     try {
-      const result = await api(`/api/jobs/${encodeURIComponent(state.job.id)}/${action}`, {});
+      const result = await api(`/api/jobs/${encodeURIComponent(jobId)}/${action}`, action === 'retry' ? { includeAI: byId('ai').checked } : {});
       if (action === 'open') announce('Opened the playlist in Music.');
       else {
+        clearTimeout(state.jobTimer);
         state.jobRevision++;
         state.job = result;
         renderJob();
-        announce(state.job.message);
+        announce(state.job.message, ['partial', 'failed', 'interrupted'].includes(state.job.state));
         if (runningJob()) state.jobTimer = setTimeout(() => pollJob(state.job.id), 400);
-        else clearTimeout(state.jobTimer);
       }
-    } catch (error) { announce(error.message, true); }
+    } catch (error) {
+      if (action === 'retry') await recoverJobSubmission(error);
+      else announce(error.message, true);
+      if (action === 'cancel' && state.job?.id === jobId && runningJob()) state.jobTimer = setTimeout(() => pollJob(jobId), 1200);
+    }
     finally { state.busy = false; updateControls(); }
   }
-  byId('cancel-job').addEventListener('click', () => jobAction('cancel'));
-  byId('retry-job').addEventListener('click', () => jobAction('retry'));
-  byId('open-job').addEventListener('click', () => jobAction('open'));
+  byId('cancel-job').addEventListener('click', () => jobAction('cancel', 'cancel-job'));
+  byId('retry-job').addEventListener('click', () => jobAction('retry', 'retry-job'));
+  byId('open-job').addEventListener('click', () => jobAction('open', 'open-job'));
 
   function setGenres(names) {
     byId('genres').replaceChildren(...names.map(name => { const option = element('option'); option.value = name; return option; }));
@@ -502,7 +618,7 @@
       setGenres(names);
       try { localStorage.setItem('wavelength-genre-names', JSON.stringify(names)); } catch { /* Storage is optional. */ }
     } catch (error) {
-      byId('seed-note').textContent = `Genre suggestions could not load. Enter a genre to try it. ${error.message}`;
+      if (state.mode === 'genre') byId('seed-note').textContent = `Genre suggestions could not load. Enter a genre to try it. ${error.message}`;
     }
   }
 
