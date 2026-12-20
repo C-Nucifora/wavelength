@@ -24,7 +24,7 @@ struct GetStartedView: View {
                                 Text(suggestion.artist).font(.headline)
                                 Text(suggestion.basis).font(.caption).foregroundStyle(Palette.muted)
                                 Button("Use \(suggestion.artist)") { model.requestHistorySeed(suggestion) }
-                                    .disabled(model.building || model.activeJob).accessibilityLabel("Use \(suggestion.artist) as Discover seed")
+                                    .disabled(model.busy || model.building || model.activeJob).accessibilityLabel("Use \(suggestion.artist) as Discover seed")
                             }.frame(maxWidth: .infinity, alignment: .leading).padding(16).background(Palette.panel)
                                 .clipShape(RoundedRectangle(cornerRadius: 9))
                         }
@@ -50,7 +50,7 @@ private struct HistoryControls: View {
             if !sources.isEmpty {
                 Picker("History source", selection: Binding(get: { model.historySource }, set: { source in if let source { model.selectHistorySource(source) } })) {
                     ForEach(sources) { source in Text(source.sourceLabel).tag(Optional(source.source)) }
-                }.pickerStyle(.menu).accessibilityLabel("Listening history source")
+                }.pickerStyle(.menu).disabled(!model.connected || model.historyOperation == .forgetting).accessibilityLabel("Listening history source")
             }
             HStack(spacing: 12) {
                 Button(sources.contains { $0.source == "library" } ? "Refresh Music library" : "Read Music library") {
@@ -207,40 +207,51 @@ struct HistoryImportSheet: View {
 
 struct HistoryFilePicker: View {
     @ObservedObject var model: AppModel
+    @State private var activePanel: NSOpenPanel?
     var body: some View {
         Button("Choose one CSV…") {
+            guard activePanel == nil else { return }
             let panel = NSOpenPanel()
             panel.allowsMultipleSelection = false; panel.canChooseFiles = true; panel.canChooseDirectories = false
             panel.allowedContentTypes = [.commaSeparatedText]; panel.allowsOtherFileTypes = false
             panel.canCreateDirectories = false
+            activePanel = panel
             panel.begin { result in
+                guard activePanel === panel else { return }
+                activePanel = nil
                 guard result == .OK, let url = panel.url else { return }
                 Task { await model.previewHistoryFile(url) }
             }
-        }.disabled(!model.connected || model.historyOperation != .idle)
+        }.disabled(!model.connected || model.historyOperation != .idle || activePanel != nil)
             .accessibilityLabel("Choose a single CSV file for preview")
+            .onDisappear { activePanel?.cancel(nil); activePanel = nil }
     }
 }
 
 struct ListeningView: View {
     @ObservedObject var model: AppModel
     private var source: HistorySourceSummary? { model.history?.sources.first { $0.source == model.historySource } }
+    private var currentPage: HistoryPage? {
+        guard let source, let page = model.history?.page, page.source == source.source, source.pageKinds.contains(page.kind) else { return nil }
+        return page
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Listening").font(.system(size: 29, weight: .medium))
             HistoryControls(model: model)
             if let source {
+                let controlsDisabled = !model.connected || model.historyOperation == .forgetting
                 ScrollView { HistorySourceDetails(source: source).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 200)
-                Picker("Listening view", selection: Binding(get: { model.history?.page?.kind ?? "artists" }, set: { kind in Task { await model.loadHistory(kind: kind) } })) {
+                Picker("Listening view", selection: Binding(get: { currentPage?.kind ?? "artists" }, set: { kind in Task { await model.loadHistory(kind: kind) } })) {
                     ForEach(source.pageKinds, id: \.self) { kind in Text(kind.capitalized).tag(kind) }
-                }.pickerStyle(.segmented).accessibilityLabel("Listening table or chart")
-                if let page = model.history?.page, source.pageKinds.contains(page.kind) {
+                }.pickerStyle(.segmented).disabled(controlsDisabled).accessibilityLabel("Listening table or chart")
+                if let page = currentPage {
                     HistoryPageView(page: page)
                     HStack {
-                        Button("Previous") { Task { await model.loadHistory(kind: page.kind, offset: max(0, page.offset - 50)) } }.disabled(page.offset == 0)
+                        Button("Previous") { Task { await model.loadHistory(kind: page.kind, offset: max(0, page.offset - 50)) } }.disabled(controlsDisabled || page.offset == 0)
                             .accessibilityLabel("Previous page of listening rows")
                         Text(page.rows.isEmpty ? "0 of \(page.total) rows" : "\(page.offset + 1)–\(page.offset + page.rows.count) of \(page.total) rows").font(.caption)
-                        Button("Next") { Task { await model.loadHistory(kind: page.kind, offset: page.offset + 50) } }.disabled(page.offset + 50 >= page.total || page.offset + 50 > 100000)
+                        Button("Next") { Task { await model.loadHistory(kind: page.kind, offset: page.offset + 50) } }.disabled(controlsDisabled || page.offset + 50 >= page.total || page.offset + 50 > 100000)
                             .accessibilityLabel("Next page of listening rows")
                     }
                 } else {

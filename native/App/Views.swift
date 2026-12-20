@@ -52,7 +52,7 @@ struct ContentView: View {
         .frame(minWidth: 960, minHeight: 680)
         .sheet(item: $review) { track in ReviewSheet(model: model, track: track) }
         .confirmationDialog("Use this artist as your starting point?", isPresented: Binding(get: { model.pendingHistorySeed != nil }, set: { if !$0 { model.cancelHistorySeed() } })) {
-            Button("Replace draft and use artist") { model.confirmHistorySeed() }.disabled(model.building || model.activeJob)
+            Button("Replace draft and use artist") { model.confirmHistorySeed() }.disabled(model.busy || model.building || model.activeJob)
             Button("Cancel", role: .cancel) { model.cancelHistorySeed() }
         } message: {
             Text("Using \(model.pendingHistorySeed?.artist ?? "this artist") clears the current draft. You can review the seed in Discover before requesting a new preview.")
@@ -253,9 +253,9 @@ private struct Sidebar: View {
                 Text(model.includeAI ? "On. Artists recorded as AI may be included." : "Off. Known AI artists are excluded. Unknown provenance stays visible for review.").font(.system(size: 11)).foregroundStyle(Palette.muted)
                 Button { Task { await model.preview() } } label: { Text("Preview playlist").frame(maxWidth: .infinity) }
                     .buttonStyle(.borderedProminent).controlSize(.large).disabled(!model.canPreview).keyboardShortcut(.return, modifiers: .command)
-                if model.building { Button("Cancel preview") { Task { await model.cancelPreview() } }.disabled(model.busy).frame(maxWidth: .infinity) }
+                if model.building { Button("Cancel preview") { Task { await model.cancelPreview() } }.disabled(model.busy || !model.connected).frame(maxWidth: .infinity) }
                 if model.busy { ProgressView().controlSize(.small).accessibilityLabel("Request in progress") }
-                Text("Preview and check first. Only Create in Music changes your library.").font(.system(size: 11)).foregroundStyle(Palette.muted)
+                Text("Preview and check first. Creating or retrying a playlist can change your library.").font(.system(size: 11)).foregroundStyle(Palette.muted)
                 }
             }.padding(22)
         }.frame(maxHeight: .infinity).background(Palette.background)
@@ -331,7 +331,7 @@ private struct ReviewSheet: View {
                     }.pickerStyle(.segmented)
                     Text("Evidence or source URL").font(.caption)
                     TextEditor(text: $evidence).frame(height: 95).font(.body).border(Palette.line).accessibilityLabel("Artist provenance evidence")
-                    Text("\(evidence.count) / 2000 characters. This is your assessment, not independent verification.").font(.caption).foregroundStyle(Palette.muted)
+                    Text("\(evidence.utf16.count) / 2000 characters. This is your assessment, not independent verification.").font(.caption).foregroundStyle(Palette.muted)
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
             if let error = model.error { Text(error).font(.caption).foregroundStyle(Palette.iris).textSelection(.enabled) }
@@ -340,7 +340,7 @@ private struct ReviewSheet: View {
                 Spacer()
                 Button("Save assessment") {
                     Task { if await model.saveProvenance(track: track, kind: kind, evidence: evidence) { dismiss() } }
-                }.buttonStyle(.borderedProminent).disabled(!model.connected || model.busy || model.building || model.activeJob || evidence.count > 2000)
+                }.buttonStyle(.borderedProminent).disabled(!model.connected || model.busy || model.building || model.activeJob || evidence.utf16.count > 2000)
                     .keyboardShortcut(.defaultAction)
             }
         }.padding(24).frame(width: 580, height: 560).background(Palette.background).preferredColorScheme(.dark).tint(Palette.iris)
@@ -386,7 +386,10 @@ private struct JobPanel: View {
             }
             HStack {
                 if job.songActive { Button("Cancel creation") { Task { await model.jobAction("cancel") } } }
-                if job.retryable { Button(job.finishable ? "Finish playlist" : "Retry remaining songs") { Task { await model.jobAction("retry") } } }
+                if job.retryable {
+                    Button(job.finishable ? "Finish playlist" : "Retry remaining songs") { Task { await model.jobAction("retry") } }
+                        .disabled(model.activeJob || model.historyScanInFlight || model.building)
+                }
                 Spacer()
                 if job.songActive { Text("Cancellation stops after the current song.").font(.system(size: 10)).foregroundStyle(Palette.muted) }
             }.disabled(model.busy || !model.connected)

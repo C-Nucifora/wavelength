@@ -90,6 +90,7 @@ struct Preflight: Codable {
     var id: String; var newLibraryAdditions: Int; var existingLibrarySongs: Int; var total: Int
     var generation: String?; var storefront: String?; var availableCatalogTracks: Int?; var unavailableCatalogTracks: Int?
     var unavailableCatalogIds: [String]?
+    var expiresAtMs: Double?
 }
 struct SessionResponse: Codable { var token: String }
 struct ReadyResponse: Codable { var ready: Bool; var instance: String; var activeJob: MusicJob? }
