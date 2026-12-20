@@ -134,6 +134,12 @@ export class Jobs {
       }
       if (!job.connectionGeneration) throw new Error("Check the Apple Music connection before creating a playlist.");
       if (!job.playlistId) {
+        if (this.cancelled.has(job.id)) {
+          job.state = "cancelled";
+          job.message = "Stopped before creating the playlist. Nothing was written to Apple Music.";
+          this.save(job);
+          return;
+        }
         if (job.creationState === "unknown" || job.creationState === "in-flight") throw new Error("Playlist creation outcome is unknown; a second create is blocked.");
         const seed = job.tracks[0]!;
         seed.track = this.assess(seed.track, job.includeAI === true);
@@ -146,11 +152,17 @@ export class Jobs {
           const playlist = await music.ensurePlaylist(job.name, undefined, {connectionGeneration: job.connectionGeneration, expectedCatalogIds, ...(job.coverEligible ? {jobId: job.id} : {})});
           job.playlistId = playlist.id;
           job.creationState = "known";
-          this.save(job);
         } catch (error) {
           job.creationState = (error as {uncertain?: boolean})?.uncertain === false ? "not-started" : "unknown";
+          if (job.creationState === "not-started") {seed.state = "pending"; delete seed.outcome; delete seed.error;}
+          else {seed.state = "failed"; seed.error = "Playlist creation outcome is unknown. This song may already be in Apple Music.";}
           throw error;
         }
+        if (this.cancelled.has(job.id)) {
+          seed.state = "failed";
+          seed.error = "Stopped before confirming the first song. Retry will check it in Apple Music.";
+        }
+        this.save(job);
       }
       for (let position = 0; position < job.tracks.length; position++) {
         if (this.cancelled.has(job.id)) break;
