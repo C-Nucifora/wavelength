@@ -3,6 +3,7 @@ import type {
   HistoryResponse, HistoryRow, HistorySourceSummary, HistorySuggestion, LibraryTrack,
 } from "./history-types";
 import { HISTORY_LIMITS } from "./history-types";
+import { compareDates } from "./history";
 
 function availableSum(values: readonly (number | null)[]): number | null {
   const available = values.filter((value): value is number => value !== null);
@@ -32,7 +33,7 @@ function lastDate(a: HistoryDate | null, b: HistoryDate | null): HistoryDate | n
   if (!b) return a;
   if (a.kind === "unresolved") return b.kind === "unresolved" && exactCompare(a.value, b.value) > 0 ? a : b;
   if (b.kind === "unresolved") return a;
-  return dateNumber(a) >= dateNumber(b) ? a : b;
+  return compareDates(a, b) >= 0 ? a : b;
 }
 
 function metricLabel(envelope: HistoryEnvelope): string {
@@ -62,7 +63,9 @@ function ranking(envelope: HistoryEnvelope, kind: HistoryKind): { rows: HistoryR
       previous[field] = availableSum([previous[field], row[field]]);
     }
     for (const field of ["artist", "album", "albumArtist", "genre"] as const) {
-      if (previous[field] !== row[field]) previous[field] = null;
+      // The album key already matched the album artist or its track artist fallback.
+      if (kind === "albums" && field === "albumArtist") previous.albumArtist ??= row.albumArtist;
+      else if (previous[field] !== row[field]) previous[field] = null;
     }
     previous.lastDate = lastDate(previous.lastDate, row.lastDate);
   }

@@ -226,7 +226,8 @@ export function createApp({store, port, discovery, music, readLibraryHistory, no
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const conflict = /superseded or forgotten|Select the file again|Confirm replacement/.test(message);
-      const oversized = /^(?:CSV|History fields|Library) (?:field )?exceeds? (?:20 MiB|4,000 characters|100,000 data rows|50,000 tracks)/.test(message);
+      const oversized = message === "Music library snapshot is too large for the 32 MiB response limit." ||
+        /^(?:CSV|History fields|Library|Music library(?: fields)?) (?:field )?exceeds? (?:20 MiB|4,000 characters|100,000 data rows|50,000 tracks)/.test(message);
       return json({error: message}, (error as {status?: number})?.status || (conflict ? 409 : oversized ? 413 : 400));
     }
   }

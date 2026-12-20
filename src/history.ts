@@ -105,7 +105,7 @@ function emptyCoverage(availableFields: string[] = [], warnings: string[] = []):
   };
 }
 
-function compareDates(left: HistoryDate, right: HistoryDate): number {
+export function compareDates(left: HistoryDate, right: HistoryDate): number {
   if (left.kind === "instant" && right.kind === "instant") return Date.parse(left.value) - Date.parse(right.value);
   const a = /^([+-]?\d+)-(\d{2})-(\d{2})/.exec(left.value)!;
   const b = /^([+-]?\d+)-(\d{2})-(\d{2})/.exec(right.value)!;
@@ -113,7 +113,8 @@ function compareDates(left: HistoryDate, right: HistoryDate): number {
     const difference = Number(a[component]) - Number(b[component]);
     if (difference) return difference;
   }
-  return 0;
+  // Keep the calendar date before any instants on the same day, even at midnight.
+  return Number(left.kind === "instant") - Number(right.kind === "instant");
 }
 
 function observeDate(coverage: HistoryCoverage, date: HistoryDate | null): void {
@@ -215,7 +216,8 @@ export async function parseAppleCSV(chunks: AsyncIterable<Uint8Array>, library: 
           }
           record.albumArtist = nullableText(track.albumArtist);
         } else coverage.unmatchedRows++;
-        if (record.enriched.length) coverage.enrichedRows++;
+        // Album artist also comes from the library and affects album rankings.
+        if (record.enriched.length || record.albumArtist !== null) coverage.enrichedRows++;
         for (const field of ["artist", "album", "genre", "reportedDurationMs", "mediaDurationMs"] as const) {
           if (record[field] === null) coverage.missing[field]++;
         }
